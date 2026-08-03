@@ -47,7 +47,7 @@ DreamCycle 是一套**自主知识维护引擎**，以离线批处理形式运�
 | --- | --- |
 | 不引入破坏性操作 | 删除替换为归档（`_archived/`），本质是路径迁移 |
 | 偏好更新而非新建 | 写入守卫强制要求 `target_uri`（更新）或 `allow_create_reason`（新建需理由）|
-| 去重优先于创建 | 同分类内 token 重叠 ≥ 55% 即拒绝新建，引导合并 |
+| 去重优先于创建 | 新建前用 embedding 语义相似度判重，命中则拦截并给出可更新的 `target_uri` |
 | 不阻塞团队协作 | 仅在配置的时间窗口内运行（默认 0:00–6:00），非持久化服务 |
 | 不暴露维护痕迹 | 输出经 sanitize 过滤维护项目名，诊断写入本地 report 而非团队空间 |
 
@@ -71,26 +71,15 @@ DreamCycle 是一套**自主知识维护引擎**，以离线批处理形式运�
 
 ## 系统架构
 
-```mermaid
-flowchart TB
-    CLI["CLI 入口 (--once / --daemon / --status / --reset)"]
-    Scheduler["Scheduler<br/>时间窗口守卫 · 周期历史 state.json"]
-    Jobs["Job 层<br/>team_overview → dedup → cleanup → onboarding → consolidate"]
-    ReAct["ReAct 引擎<br/>Planner + Memory + Tool 循环"]
-    Tools["Viking 工具<br/>search / read / browse / remember / forget + 写入守卫"]
-    Viking["OpenViking<br/>团队记忆命名空间"]
+<div align="center">
+  <img src="docs/assets/maintenance-loop.png" width="860" alt="DreamCycle 维护循环：时间窗口 → 调度器 → 任务 → ReAct 推理 → OpenViking">
+</div>
 
-    CLI --> Scheduler
-    Scheduler --> Jobs
-    Jobs --> ReAct
-    ReAct --> Tools
-    Tools --> Viking
-```
+一句话流程：**到点触发 → 调度器按优先级排队任务 → ReAct 引擎边推理边调用工具 → 读写 OpenViking 团队记忆**。
 
-- **Scheduler**：按时间窗口决定是否执行，把每轮结果写入 `state.json`，按 priority 顺序驱动 Job。
-- **Job 层**：每个 Job 提供 system prompt 和 TaskPlan，描述该类退化的巡检与修正目标。
-- **ReAct 引擎**：Planner 规划、Memory 维护上下文、按工具调用循环推进，直到完成或达到 `max_turns`。
-- **Viking 工具**：读工具可跨用户检索；写/归档工具受限于认证用户自己的 memory，绝不触碰 resources / skills / sessions。
+- **Scheduler**：只在时间窗口内跑，按 priority 顺序驱动 Job，每轮结果写入 `state.json`。
+- **ReAct 引擎**：规划 + 工具循环，直到完成或达到 `max_turns`；完成状态锚定到真实写操作，不认口头声明。
+- **Viking 工具**：读可跨用户，写/归档只限本人 memory，绝不触碰 resources / skills / sessions。
 
 ---
 
@@ -157,9 +146,13 @@ dreamcycle --env-file /path/to/.env                   # 指定 env 文件
 
 DreamCycle 采用"多个人来源 + 单团队目标"的读写模型：
 
-- **团队 Key（`OPENVIKING_API_KEY`）** 是唯一写入目标，所有归档/更新都绑定到它解析出的 user 空间。
-- **个人 Key（`OPENVIKING_SOURCE_API_KEYS`）** 只作读取来源。`consolidate` 等 Job 从多个个人空间检索共性经验，去标识后写入团队空间，避免把个人偏好直接发布成团队 SOP。
-- 检索工具支持 `all` scope：同时查团队目标与每个个人来源；读取工具按来源用户路由，团队 Key 不越权访问个人空间的写操作。
+<div align="center">
+  <img src="docs/assets/sources-to-team.png" width="820" alt="多个个人空间只读汇聚，提炼去标识后写入单一团队空间">
+</div>
+
+- **个人 Key（`OPENVIKING_SOURCE_API_KEYS`）** 只读：多个个人空间的共性经验被检索、提炼、去标识。
+- **团队 Key（`OPENVIKING_API_KEY`）** 是唯一写入目标：归档/更新都绑定到它，个人偏好不会直接变成团队 SOP。
+- 检索支持 `all` scope 同时查团队与各个人来源；团队 Key 无权写个人空间。
 
 ---
 

@@ -47,7 +47,7 @@ Its notion of "evolution" is: **the LLM discovers knowledge decay on its own and
 | --- | --- |
 | No destructive operations | Deletion is replaced by archiving (`_archived/`), essentially a path move |
 | Prefer updates over creation | Write guard requires `target_uri` (update) or `allow_create_reason` (create needs a reason) |
-| Dedup before create | ≥ 55% token overlap within a category rejects creation and steers toward merging |
+| Dedup before create | new docs are checked by embedding semantic similarity; a hit is blocked with a `target_uri` to update instead |
 | Never block collaboration | Runs only inside a configured time window (default 0:00–6:00); not a persistent service |
 | No maintenance footprint | Output is sanitized to strip the maintenance project name; diagnostics go to local reports, not the team space |
 
@@ -71,26 +71,15 @@ Use `--jobs` to run only a subset, e.g. `dreamcycle --once --jobs team_overview,
 
 ## Architecture
 
-```mermaid
-flowchart TB
-    CLI["CLI entry (--once / --daemon / --status / --reset)"]
-    Scheduler["Scheduler<br/>active-window guard · cycle history state.json"]
-    Jobs["Job layer<br/>team_overview → dedup → cleanup → onboarding → consolidate"]
-    ReAct["ReAct engine<br/>Planner + Memory + Tool loop"]
-    Tools["Viking tools<br/>search / read / browse / remember / forget + write guards"]
-    Viking["OpenViking<br/>team memory namespace"]
+<div align="center">
+  <img src="docs/assets/maintenance-loop.png" width="860" alt="DreamCycle maintenance loop: time window → scheduler → jobs → ReAct → OpenViking">
+</div>
 
-    CLI --> Scheduler
-    Scheduler --> Jobs
-    Jobs --> ReAct
-    ReAct --> Tools
-    Tools --> Viking
-```
+In one line: **the window opens → the scheduler queues jobs by priority → the ReAct engine reasons and calls tools → it reads/writes OpenViking team memory**.
 
-- **Scheduler**: decides whether to run based on the time window, persists each round into `state.json`, and drives jobs by priority.
-- **Job layer**: each job supplies a system prompt and a TaskPlan describing the decay to inspect and repair.
-- **ReAct engine**: the planner plans, memory keeps context, and tool calls loop until completion or `max_turns`.
-- **Viking tools**: read tools may look across users; write/archive tools are restricted to the authenticated user's own memory and never touch resources / skills / sessions.
+- **Scheduler**: runs only inside the time window, drives jobs by priority, persists each round to `state.json`.
+- **ReAct engine**: plan + tool loop until done or `max_turns`; completion is anchored to real writes, not self-report.
+- **Viking tools**: reads may cross users; writes/archives are limited to the user's own memory and never touch resources / skills / sessions.
 
 ---
 
@@ -157,9 +146,13 @@ You can also use `./run.sh` at the repo root; it activates the venv, loads `.env
 
 DreamCycle uses a "multiple personal sources + single team target" read/write model:
 
-- The **team key (`OPENVIKING_API_KEY`)** is the only write target; every archive/update binds to the user space it decodes to.
-- **Personal keys (`OPENVIKING_SOURCE_API_KEYS`)** are read sources only. Jobs such as `consolidate` search across personal spaces, de-identify shared patterns, and write them to the team space — so personal preferences are never published directly as team SOPs.
-- Search tools support the `all` scope: query the team target plus every personal source; read tools route by source user, and the team key never gains write access to personal spaces.
+<div align="center">
+  <img src="docs/assets/sources-to-team.png" width="820" alt="Multiple personal spaces read-only, distilled and de-identified into one team space">
+</div>
+
+- **Personal keys (`OPENVIKING_SOURCE_API_KEYS`)** are read-only: common patterns across personal spaces are searched, distilled, and de-identified.
+- The **team key (`OPENVIKING_API_KEY`)** is the only write target: archives/updates bind to it, so personal preferences never become team SOPs directly.
+- Search supports the `all` scope across the team target and every personal source; the team key can never write to a personal space.
 
 ---
 
