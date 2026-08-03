@@ -140,16 +140,26 @@ class Scheduler:
         from .tools.policy import MemoryAuditTool, MemorySanitizeTool
 
         client = VikingHTTPClient(self._config.viking)
+        source_clients = [
+            VikingHTTPClient(self._config.viking, api_key_override=api_key)
+            for api_key in self._config.viking.source_api_keys
+        ]
         registry = ToolRegistry()
 
         customer_id = self._config.viking.customer_id
 
-        registry.register(VikingSearchTool(client, customer_id))
-        registry.register(VikingReadTool(client))
+        registry.register(
+            VikingSearchTool(
+                client,
+                customer_id,
+                source_clients=source_clients,
+            )
+        )
+        registry.register(VikingReadTool(client, source_clients=source_clients))
         registry.register(VikingBrowseTool(client, customer_id))
         registry.register(VikingRememberTool(client, customer_id))
         registry.register(VikingForgetTool(client, customer_id))
-        registry.register(ListCustomersTool(client))
+        registry.register(ListCustomersTool(client, source_clients=source_clients))
         registry.register(MemoryAuditTool(client, customer_id))
         registry.register(MemorySanitizeTool(client, customer_id))
         registry.register(SaveReportTool(self._config.log.report_dir))

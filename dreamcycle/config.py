@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 from pathlib import Path
 from typing import Optional
@@ -26,11 +28,15 @@ class OpenVikingConfig(BaseSettings):
     """
     endpoint: str = Field(default="http://127.0.0.1:1933", alias="OPENVIKING_ENDPOINT")
     api_key: str = Field(default="", alias="OPENVIKING_API_KEY")
-    account: str = Field(default="default", alias="OPENVIKING_ACCOUNT")
+    account: str = Field(default="", alias="OPENVIKING_ACCOUNT")
+    source_api_keys_raw: str = Field(
+        default="",
+        alias="OPENVIKING_SOURCE_API_KEYS",
+    )
     # The authenticated OpenViking user DreamCycle acts as (X-OpenViking-User).
     # Its own ``viking://user/memories/`` is the maintained space.
     agent_id: str = Field(
-        default="dreamcycle",
+        default="",
         validation_alias=AliasChoices("OPENVIKING_AGENT_ID", "OPENVIKING_TEAM_USER"),
     )
     agent: str = Field(default="dreamcycle", alias="OPENVIKING_AGENT")
@@ -45,6 +51,47 @@ class OpenVikingConfig(BaseSettings):
     class Config:
         env_prefix = ""
         extra = "ignore"
+
+    def model_post_init(self, __context):
+        key_account, key_user = parse_openviking_key(self.api_key)
+        if not self.account:
+            self.account = key_account
+        if not self.agent_id:
+            self.agent_id = key_user
+
+    @property
+    def source_api_keys(self) -> list[str]:
+        raw = str(self.source_api_keys_raw or "").strip()
+        if not raw:
+            return []
+        try:
+            parsed = json.loads(raw)
+            values = parsed if isinstance(parsed, list) else [str(parsed)]
+        except (TypeError, ValueError):
+            values = raw.replace("\n", ",").split(",")
+        team_key = str(self.api_key or "").strip()
+        return list(
+            dict.fromkeys(
+                value
+                for item in values
+                if (value := str(item or "").strip()) and value != team_key
+            )
+        )
+
+
+def parse_openviking_key(value: str) -> tuple[str, str]:
+    """Return ``(account, user)`` encoded in an OpenViking key."""
+    parts = str(value or "").strip().split(".")
+    if len(parts) < 3:
+        return "", ""
+    decoded: list[str] = []
+    for part in parts[:2]:
+        try:
+            padding = "=" * (-len(part) % 4)
+            decoded.append(base64.b64decode(part + padding).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return "", ""
+    return decoded[0].strip(), decoded[1].strip()
 
 
 class LLMConfig(BaseSettings):

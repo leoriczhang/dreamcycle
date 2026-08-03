@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
-from ..config import OpenVikingConfig
+from ..config import OpenVikingConfig, parse_openviking_key
 from .base import Tool, ToolResult
 
 logger = logging.getLogger(__name__)
@@ -140,6 +140,36 @@ def in_readable_space(uri: str, owner: str = "") -> bool:
 def user_root() -> str:
     """The authenticated user's own root URI (user-relative shorthand)."""
     return "viking://user/"
+
+
+def _canonical_user_uri(uri: str, user: str) -> str:
+    """Attach the authenticated source user to a relative user URI."""
+    parts = _uri_segments(uri)
+    if (
+        user
+        and len(parts) > 1
+        and parts[0] == "user"
+        and parts[1] in _USER_RELATIVE_ROOTS
+    ):
+        return f"viking://user/{user}/{'/'.join(parts[1:])}"
+    return uri
+
+
+def _search_result_items(payload: Any) -> List[Any]:
+    """Normalize OpenViking's flat and categorized search envelopes."""
+    result = payload.get("result", payload.get("items", []))
+    if isinstance(result, list):
+        return result
+    if not isinstance(result, dict):
+        return []
+    if isinstance(result.get("items"), list):
+        return result["items"]
+    items: List[Any] = []
+    for category in ("memories", "resources", "skills"):
+        values = result.get(category)
+        if isinstance(values, list):
+            items.extend(values)
+    return items
 
 
 FORBIDDEN_USER_FACING_TERMS = (
@@ -255,17 +285,29 @@ def _slugify_title(title: str) -> str:
 class VikingHTTPClient:
     """Shared HTTP client for OpenViking operations."""
 
-    def __init__(self, config: OpenVikingConfig, *, user_override: Optional[str] = None):
+    def __init__(
+        self,
+        config: OpenVikingConfig,
+        *,
+        user_override: Optional[str] = None,
+        api_key_override: Optional[str] = None,
+    ):
         self._endpoint = config.endpoint.rstrip("/")
-        self._user = user_override or config.agent_id
+        api_key = (
+            str(api_key_override).strip()
+            if api_key_override is not None
+            else str(config.api_key or "").strip()
+        )
+        key_account, key_user = parse_openviking_key(api_key)
+        self._user = user_override or key_user or config.agent_id
         self._headers = {
-            "X-OpenViking-Account": config.account,
+            "X-OpenViking-Account": key_account or config.account,
             "X-OpenViking-User": self._user,
         }
         if config.agent:
             self._headers["X-OpenViking-Agent"] = config.agent
-        if config.api_key:
-            self._headers["X-API-Key"] = config.api_key
+        if api_key:
+            self._headers["X-API-Key"] = api_key
         self._client = httpx.Client(headers=self._headers, timeout=30.0)
 
     @property
@@ -286,9 +328,15 @@ class VikingHTTPClient:
 class VikingSearchTool(Tool):
     """Search the OpenViking knowledge base via POST /api/v1/search/find."""
 
-    def __init__(self, client: VikingHTTPClient, customer_id: str = ""):
+    def __init__(
+        self,
+        client: VikingHTTPClient,
+        customer_id: str = "",
+        source_clients: Optional[List[VikingHTTPClient]] = None,
+    ):
         self._client = client
         self._customer_id = customer_id
+        self._source_clients = list(source_clients or [])
 
     @property
     def name(self) -> str:
@@ -299,8 +347,8 @@ class VikingSearchTool(Tool):
         return (
             "Semantic search over your own OpenViking memory. "
             "scope: memories=your own memories/ only (default), "
-            "own=your memories/ plus your peers/ memories. "
-            "Never searches other users or non-memory namespaces."
+            "own=your memories/ plus your peers/ memories, "
+            "all=team target plus every configured personal-key source."
         )
 
     @property
@@ -311,8 +359,8 @@ class VikingSearchTool(Tool):
                 "query": {"type": "string", "description": "Search query."},
                 "scope": {
                     "type": "string",
-                    "enum": ["memories", "own"],
-                    "description": "memories=your own memories/ (default), own=your memories/ + peers/.",
+                    "enum": ["memories", "own", "all"],
+                    "description": "memories=team target memories, own=target memories + peers, all=target plus personal-key sources.",
                 },
                 "limit": {"type": "integer", "description": "Max results (default: 10)."},
             },
@@ -321,34 +369,68 @@ class VikingSearchTool(Tool):
 
     def execute(self, **kwargs) -> ToolResult:
         query = kwargs.get("query", "")
-        # Back-compat: legacy "shared" == own memories; legacy "all" no longer
-        # crosses to other users — it is clamped to the user's own space.
         scope = kwargs.get("scope", "memories")
         limit = kwargs.get("limit", 10)
 
-        if scope in ("own", "all"):
+        if scope == "own":
             target_uri = user_root() if not self._customer_id else maintained_space_root(self._customer_id)
         else:
             target_uri = maintained_space_root(self._customer_id)
 
-        payload: Dict[str, Any] = {"query": query, "limit": limit, "target_uri": target_uri}
-
-        try:
-            resp = self._client.post("/api/v1/search/find", json=payload)
-            if resp.status_code == 200:
+        targets = [(self._client, target_uri)]
+        if scope == "all":
+            targets.extend(
+                (client, maintained_space_root())
+                for client in self._source_clients
+                if client.user
+            )
+        results: List[Any] = []
+        errors: List[str] = []
+        total_limit = max(1, int(limit))
+        per_target_limit = max(1, total_limit // len(targets))
+        for client, uri in targets:
+            try:
+                resp = client.post(
+                    "/api/v1/search/find",
+                    json={
+                        "query": query,
+                        "limit": per_target_limit,
+                        "target_uri": uri,
+                    },
+                )
+                if resp.status_code != 200:
+                    errors.append(f"{client.user}: HTTP {resp.status_code}")
+                    continue
                 data = resp.json()
-                results = data.get("result", data.get("items", []))
-                if isinstance(results, dict):
-                    results = results.get("items", [])
-                results = self._filter_readable(results)
-                output = json.dumps(results, ensure_ascii=False, indent=2)
-                return ToolResult(success=True, output=output, metadata={"count": len(results) if isinstance(results, list) else 0})
-            else:
-                return ToolResult(success=False, output=f"HTTP {resp.status_code}: {resp.text[:200]}")
-        except Exception as e:
-            return ToolResult(success=False, output="", error=str(e))
+                items = _search_result_items(data)
+                items = self._filter_readable(items, client)
+                for item in items if isinstance(items, list) else []:
+                    if isinstance(item, dict):
+                        item = dict(item)
+                        item["source_user"] = client.user
+                        for field in ("uri", "path"):
+                            if item.get(field):
+                                item[field] = _canonical_user_uri(
+                                    str(item[field]),
+                                    client.user,
+                                )
+                    results.append(item)
+            except Exception as exc:
+                errors.append(f"{client.user}: {exc}")
+        output = json.dumps(results[:total_limit], ensure_ascii=False, indent=2)
+        if results or not errors:
+            return ToolResult(
+                success=True,
+                output=output,
+                metadata={"count": min(len(results), total_limit), "errors": errors},
+            )
+        return ToolResult(success=False, output="", error="; ".join(errors))
 
-    def _filter_readable(self, results: Any) -> Any:
+    def _filter_readable(
+        self,
+        results: Any,
+        client: Optional[VikingHTTPClient] = None,
+    ) -> Any:
         """Drop any result outside the user's own memories/ + peers/ scope.
 
         Defense in depth: even if the backend widens the target, the maintainer
@@ -356,7 +438,7 @@ class VikingSearchTool(Tool):
         """
         if not isinstance(results, list):
             return results
-        owner = self._client.user
+        owner = (client or self._client).user
         kept = []
         for item in results:
             uri = ""
@@ -371,8 +453,15 @@ class VikingSearchTool(Tool):
 class VikingReadTool(Tool):
     """Read content at a viking:// URI via GET /api/v1/content/read."""
 
-    def __init__(self, client: VikingHTTPClient):
+    def __init__(
+        self,
+        client: VikingHTTPClient,
+        source_clients: Optional[List[VikingHTTPClient]] = None,
+    ):
         self._client = client
+        self._clients_by_user = {
+            source.user: source for source in (source_clients or []) if source.user
+        }
 
     @property
     def name(self) -> str:
@@ -394,14 +483,22 @@ class VikingReadTool(Tool):
 
     def execute(self, **kwargs) -> ToolResult:
         uri = kwargs.get("uri", "")
-        if not in_readable_space(uri, self._client.user):
+        client = self._client
+        parts = _uri_segments(str(uri or ""))
+        if (
+            len(parts) > 2
+            and parts[0] == "user"
+            and parts[1] not in _USER_RELATIVE_ROOTS
+        ):
+            client = self._clients_by_user.get(parts[1], self._client)
+        if not in_readable_space(uri, client.user):
             return ToolResult(
                 success=False,
                 output=f"DENIED: can only read your own memories/ or peers/ URIs: {uri}",
             )
 
         try:
-            resp = self._client.get("/api/v1/content/read", params={"uri": uri})
+            resp = client.get("/api/v1/content/read", params={"uri": uri})
             if resp.status_code == 200:
                 data = resp.json()
                 content = data.get("result", data.get("content", ""))
@@ -730,8 +827,15 @@ class VikingForgetTool(Tool):
 class ListCustomersTool(Tool):
     """List all peers under the authenticated user's own peers/ directory."""
 
-    def __init__(self, client: VikingHTTPClient):
+    def __init__(
+        self,
+        client: VikingHTTPClient,
+        source_clients: Optional[List[VikingHTTPClient]] = None,
+    ):
         self._client = client
+        self._source_users = sorted(
+            {source.user for source in (source_clients or []) if source.user}
+        )
 
     @property
     def name(self) -> str:
@@ -746,6 +850,12 @@ class ListCustomersTool(Tool):
         return {"type": "object", "properties": {}}
 
     def execute(self, **kwargs) -> ToolResult:
+        if self._source_users:
+            return ToolResult(
+                success=True,
+                output=json.dumps(self._source_users, ensure_ascii=False),
+                metadata={"count": len(self._source_users)},
+            )
         peers_uri = "viking://user/peers/"
         try:
             resp = self._client.get("/api/v1/fs/ls", params={"uri": peers_uri, "node_limit": 100})
