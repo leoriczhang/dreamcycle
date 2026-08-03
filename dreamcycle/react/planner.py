@@ -94,6 +94,7 @@ class TaskPlanner:
                 Task(id="to-3", description="Check whether member/project facts changed since the authoritative document", priority=TaskPriority.MEDIUM),
                 Task(id="to-4", description="Update the authoritative document in place; do not create a parallel version", priority=TaskPriority.HIGH),
                 Task(id="to-5", description="Archive redundant team overview/project summary variants after merging", priority=TaskPriority.MEDIUM),
+                Task(id="to-6", description="Record members, projects, and the authoritative doc URI to shared_notes for later jobs", priority=TaskPriority.MEDIUM),
             ],
         )
 
@@ -102,11 +103,11 @@ class TaskPlanner:
         return TaskPlan(
             job_name="deduplication",
             tasks=[
+                Task(id="dd-0", description="Recall shared_notes to skip URIs already processed this round", priority=TaskPriority.MEDIUM),
                 Task(id="dd-1", description="Browse your own user memory and group files by topic", priority=TaskPriority.HIGH),
                 Task(id="dd-2", description="Find redundant variants: guides, overviews, search-friendly entries, reports, diagnostics", priority=TaskPriority.HIGH),
-                Task(id="dd-3", description="Read candidate duplicates and choose the authoritative survivor", priority=TaskPriority.HIGH),
-                Task(id="dd-4", description="Merge only durable facts into the survivor and remove maintenance branding", priority=TaskPriority.HIGH),
-                Task(id="dd-5", description="Archive redundant, temporary, or superseded entries", priority=TaskPriority.HIGH),
+                Task(id="dd-3", description="Read all candidate duplicates in one viking_read_many call and choose the authoritative survivor", priority=TaskPriority.HIGH),
+                Task(id="dd-4", description="Consolidate with a single viking_merge (write survivor + archive sources) instead of manual remember+forget", priority=TaskPriority.HIGH),
             ],
         )
 
@@ -140,8 +141,9 @@ class TaskPlanner:
         return TaskPlan(
             job_name="consolidate",
             tasks=[
+                Task(id="cs-0", description="Recall shared_notes for members/projects already established this round", priority=TaskPriority.MEDIUM),
                 Task(id="cs-1", description="List peers and scan each peer's personal memory for candidate patterns/SOPs", priority=TaskPriority.MEDIUM),
-                Task(id="cs-2", description="Keep only patterns that independently recur across 2+ different peers (team-level commonality)", priority=TaskPriority.HIGH),
+                Task(id="cs-2", description="Read candidate patterns across peers with viking_read_many; keep only ones recurring across 2+ different peers", priority=TaskPriority.HIGH),
                 Task(id="cs-3", description="Check team memory for an existing doc on the same topic to update instead of duplicating", priority=TaskPriority.HIGH),
                 Task(id="cs-4", description="Distill at most one de-identified common pattern into team memory, or skip if none truly recur", priority=TaskPriority.LOW),
             ],

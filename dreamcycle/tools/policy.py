@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any, Dict, Iterable, List, Set
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Set
 
 from .base import Tool, ToolResult
 from .viking import (
@@ -16,15 +16,24 @@ from .viking import (
     maintained_space_root,
 )
 
+if TYPE_CHECKING:
+    from ..semantic import SemanticMatcher
+
 logger = logging.getLogger(__name__)
 
 
 class MemoryAuditTool(Tool):
     """Audit shared memory for duplicate-prone and misbranded content."""
 
-    def __init__(self, client: VikingHTTPClient, customer_id: str = ""):
+    def __init__(
+        self,
+        client: VikingHTTPClient,
+        customer_id: str = "",
+        matcher: "SemanticMatcher | None" = None,
+    ):
         self._client = client
         self._customer_id = customer_id
+        self._matcher = matcher
 
     @property
     def name(self) -> str:
@@ -83,10 +92,11 @@ class MemoryAuditTool(Tool):
                     if len(findings) >= limit:
                         return ToolResult(True, json.dumps(findings, ensure_ascii=False, indent=2))
 
-            # 2) Content-similarity groups — catches redundant docs whose filenames
-            #    differ but whose bodies overlap heavily (e.g. several experiences
-            #    entries all covering the same deliverable). Grouped per directory.
-            for group in self._content_similarity_groups(contents):
+            # 2) Content-similarity groups — semantic, catches redundant docs
+            #    whose filenames differ but whose meaning overlaps (e.g. several
+            #    entries covering the same deliverable). Grouped per directory.
+            #    Skipped when no embedding backend is available (never lexical).
+            for group in self._semantic_similarity_groups(contents):
                 findings.append({
                     "type": "similar_content_group",
                     "uris": group,
@@ -151,46 +161,42 @@ class MemoryAuditTool(Tool):
         content = data.get("result", data.get("content", ""))
         return content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
 
-    @staticmethod
-    def _tokens(text: str) -> Set[str]:
-        """Extract comparison tokens: latin words + CJK bigrams from the body."""
-        body = re.sub(r"(?ms)^---\n.*?\n---\n", "", text or "").lower()
-        latin = set(re.findall(r"[a-z0-9]{3,}", body))
-        cjk_chars = re.findall(r"[\u4e00-\u9fff]", body)
-        bigrams = {"".join(pair) for pair in zip(cjk_chars, cjk_chars[1:])}
-        return latin | bigrams
-
-    def _content_similarity_groups(
-        self, contents: Dict[str, str], threshold: float = 0.5
+    def _semantic_similarity_groups(
+        self, contents: Dict[str, str], threshold: float = 0.86
     ) -> List[List[str]]:
-        """Group same-directory docs whose bodies overlap above ``threshold``.
+        """Group same-directory docs whose *meaning* overlaps by embedding.
 
-        Uses Jaccard overlap on the smaller token set so that a short entry
-        fully contained in a longer one still groups. Only compares files within
-        the same parent directory to avoid cross-topic false positives.
+        Compares only within the same parent directory to avoid cross-topic
+        noise. Returns nothing when no embedding backend is configured — the
+        audit never falls back to lexical token overlap.
         """
+        if self._matcher is None or not getattr(self._matcher, "enabled", False):
+            return []
+
+        from ..semantic import _cosine  # local import: optional dependency path
+
         by_dir: Dict[str, List[str]] = {}
         for uri in contents:
-            by_dir.setdefault(uri.rsplit("/", 1)[0], []).append(uri)
+            if contents.get(uri, "").strip():
+                by_dir.setdefault(uri.rsplit("/", 1)[0], []).append(uri)
 
-        token_cache: Dict[str, Set[str]] = {
-            uri: self._tokens(text) for uri, text in contents.items()
-        }
         groups: List[List[str]] = []
         for _dir, uris in by_dir.items():
-            remaining = [u for u in uris if len(token_cache[u]) >= 8]
+            if len(uris) < 2:
+                continue
+            vectors = self._matcher._embed([contents[u] for u in uris])
+            if vectors is None:
+                continue
+            vec_by_uri = dict(zip(uris, vectors))
             visited: Set[str] = set()
-            for i, a in enumerate(remaining):
+            for i, a in enumerate(uris):
                 if a in visited:
                     continue
                 cluster = [a]
-                ta = token_cache[a]
-                for b in remaining[i + 1:]:
+                for b in uris[i + 1:]:
                     if b in visited:
                         continue
-                    tb = token_cache[b]
-                    denom = min(len(ta), len(tb)) or 1
-                    if len(ta & tb) / denom >= threshold:
+                    if _cosine(vec_by_uri[a], vec_by_uri[b]) >= threshold:
                         cluster.append(b)
                         visited.add(b)
                 if len(cluster) > 1:

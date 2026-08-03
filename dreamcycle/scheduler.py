@@ -16,12 +16,15 @@ import signal
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Type
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Type
 
 from .config import DreamCycleConfig
 from .jobs.base import Job, JobResult, JobStatus
 from .react.engine import ReActEngine
 from .tools.base import ToolRegistry
+
+if TYPE_CHECKING:
+    from .blackboard import Blackboard
 
 logger = logging.getLogger(__name__)
 
@@ -129,15 +132,16 @@ class Scheduler:
             # Wraps midnight (e.g., 22:00-06:00)
             return hour >= start or hour < end
 
-    def _build_tools(self) -> ToolRegistry:
+    def _build_tools(self, blackboard: "Blackboard") -> ToolRegistry:
         """Build the tool registry with all available tools."""
         from .tools.viking import (
-            VikingHTTPClient, VikingSearchTool, VikingReadTool,
-            VikingBrowseTool, VikingRememberTool, VikingForgetTool,
+            VikingHTTPClient, VikingSearchTool, VikingReadTool, VikingReadManyTool,
+            VikingBrowseTool, VikingRememberTool, VikingForgetTool, VikingMergeTool,
             ListCustomersTool,
         )
         from .tools.report import SaveReportTool
         from .tools.policy import MemoryAuditTool, MemorySanitizeTool
+        from .tools.blackboard_tool import BlackboardTool
 
         client = VikingHTTPClient(self._config.viking)
         source_clients = [
@@ -147,6 +151,12 @@ class Scheduler:
         registry = ToolRegistry()
 
         customer_id = self._config.viking.customer_id
+        matcher = self._config.build_semantic_matcher()
+        if not matcher.enabled:
+            logger.warning(
+                "[Scheduler] semantic dedup disabled (no DREAMCYCLE_EMBED_MODEL); "
+                "duplicate detection is deferred to the LLM, not lexical overlap"
+            )
 
         registry.register(
             VikingSearchTool(
@@ -156,13 +166,16 @@ class Scheduler:
             )
         )
         registry.register(VikingReadTool(client, source_clients=source_clients))
+        registry.register(VikingReadManyTool(client, source_clients=source_clients))
         registry.register(VikingBrowseTool(client, customer_id))
-        registry.register(VikingRememberTool(client, customer_id))
-        registry.register(VikingForgetTool(client, customer_id))
+        registry.register(VikingRememberTool(client, customer_id, matcher=matcher))
+        registry.register(VikingForgetTool(client, customer_id, blackboard=blackboard))
+        registry.register(VikingMergeTool(client, customer_id, blackboard=blackboard))
         registry.register(ListCustomersTool(client, source_clients=source_clients))
-        registry.register(MemoryAuditTool(client, customer_id))
+        registry.register(MemoryAuditTool(client, customer_id, matcher=matcher))
         registry.register(MemorySanitizeTool(client, customer_id))
         registry.register(SaveReportTool(self._config.log.report_dir))
+        registry.register(BlackboardTool(blackboard))
 
         return registry
 
@@ -172,7 +185,12 @@ class Scheduler:
         logger.info("DreamCycle Round %d starting", self._state.rounds_today + 1)
         logger.info("=" * 60)
 
-        tools = self._build_tools()
+        from .blackboard import Blackboard
+
+        # One shared blackboard per round: jobs run on fresh engines but reuse
+        # this registry, so facts and already-processed URIs carry across jobs.
+        blackboard = Blackboard()
+        tools = self._build_tools(blackboard)
         results: List[JobResult] = []
 
         for job_class in self._job_classes:

@@ -57,6 +57,16 @@ class ReActEngine:
         self._consecutive_errors = 0
         self._max_turns = config.scheduler.max_turns_per_job
         self._max_errors = config.scheduler.max_consecutive_errors
+        # Count of mutating tool calls that actually succeeded this plan. Task
+        # completion is anchored to these events, not to LLM self-report.
+        self._successful_writes = 0
+        self._nudged_for_empty_completion = False
+
+    # Tools that mutate the maintained memory. A plan claiming completion with
+    # zero successful writes did no real maintenance and must not be trusted.
+    _WRITE_TOOLS = frozenset(
+        {"viking_remember", "viking_forget", "viking_merge", "memory_sanitize"}
+    )
 
     def execute_plan(self, plan: TaskPlan, on_step: Optional[Callable] = None) -> TaskPlan:
         """Execute a full task plan using the ReAct loop.
@@ -73,6 +83,8 @@ class ReActEngine:
         self._messages = [{"role": "system", "content": self._system_prompt}]
         self._turn_count = 0
         self._consecutive_errors = 0
+        self._successful_writes = 0
+        self._nudged_for_empty_completion = False
 
         # Initial user message with the plan
         plan_desc = self._format_plan(plan)
@@ -112,7 +124,7 @@ class ReActEngine:
             # Handle tool calls (ACT phase)
             tool_calls = message.get("tool_calls")
             if tool_calls:
-                self._consecutive_errors = 0
+                any_tool_success = False
                 for tc in tool_calls:
                     func = tc.get("function", {})
                     name = func.get("name", "")
@@ -123,6 +135,11 @@ class ReActEngine:
 
                     logger.debug("[ReAct] ACT: %s(%s)", name, json.dumps(args, ensure_ascii=False)[:80])
                     result = self._tools.execute(name, **args)
+
+                    if result.success:
+                        any_tool_success = True
+                        if name in self._WRITE_TOOLS:
+                            self._successful_writes += 1
 
                     # Record in working memory
                     self._memory.act(name, args, result.output[:500], result.success)
@@ -136,6 +153,14 @@ class ReActEngine:
                         "content": result.truncated(3000),
                     })
 
+                # Anchor the error circuit-breaker to real tool outcomes: a turn
+                # whose every tool call failed (e.g. all writes DENIED) counts as
+                # an error round instead of silently resetting progress.
+                if any_tool_success:
+                    self._consecutive_errors = 0
+                else:
+                    self._consecutive_errors += 1
+
             # Handle text response (THINK/REFLECT phase)
             elif message.get("content"):
                 content = message["content"]
@@ -143,14 +168,31 @@ class ReActEngine:
 
                 # Check for plan completion signal
                 if "PLAN COMPLETE:" in content:
+                    # Anchor completion to real work: if the model declares the
+                    # plan done without any successful mutating tool call, treat
+                    # the claim as unsubstantiated and push back once before
+                    # accepting it (some rounds legitimately find nothing to fix).
+                    if self._successful_writes == 0 and not self._nudged_for_empty_completion:
+                        self._nudged_for_empty_completion = True
+                        self._messages.append({
+                            "role": "user",
+                            "content": (
+                                "You signalled PLAN COMPLETE but no memory was actually "
+                                "updated, merged, or archived this round. Either perform the "
+                                "concrete write/merge/archive the tasks call for (via "
+                                "viking_remember with target_uri, viking_forget, or "
+                                "memory_sanitize), or, if the memory is genuinely already "
+                                "clean, restate 'PLAN COMPLETE:' and explicitly say that no "
+                                "changes were needed and why."
+                            ),
+                        })
+                        continue
                     self._memory.reflect(content)
                     self._mark_remaining_complete(plan, content)
                     if on_step:
                         on_step("reflect", "plan_complete", {}, None)
                     break
 
-                # Check for task completion markers
-                self._check_task_completion(plan, content)
                 self._memory.think(content)
                 if on_step:
                     on_step("think", content[:100], {}, None)
@@ -209,20 +251,6 @@ class ReActEngine:
             lines.append(f"{icon} {i}. [{task.priority.value}] {task.description}")
         return "\n".join(lines)
 
-    def _check_task_completion(self, plan: TaskPlan, content: str) -> None:
-        """Check if the LLM's response indicates task completion."""
-        content_lower = content.lower()
-        for task in plan.tasks:
-            if task.status != TaskStatus.PENDING:
-                continue
-            # Check if the LLM mentions completing this task
-            task_keywords = task.description.lower().split()[:4]
-            if any(kw in content_lower for kw in ["completed", "done", "finished", "完成"]):
-                if any(kw in content_lower for kw in task_keywords):
-                    task.status = TaskStatus.COMPLETED
-                    task.result = content[:200]
-                    logger.info("[ReAct] Task %s marked complete: %s", task.id, task.description[:50])
-
     def _mark_remaining_complete(self, plan: TaskPlan, summary: str) -> None:
         """Mark remaining pending tasks based on the final summary."""
         for task in plan.pending_tasks:
@@ -236,3 +264,8 @@ class ReActEngine:
     @property
     def turn_count(self) -> int:
         return self._turn_count
+
+    @property
+    def successful_writes(self) -> int:
+        """Mutating tool calls (write/archive/sanitize) that succeeded this plan."""
+        return self._successful_writes

@@ -37,6 +37,7 @@ class JobResult:
     tasks_skipped: int = 0
     turns_used: int = 0
     actions_taken: int = 0
+    writes_applied: int = 0
     errors: List[str] = field(default_factory=list)
     summary: str = ""
 
@@ -52,6 +53,7 @@ class JobResult:
             "tasks_skipped": self.tasks_skipped,
             "turns_used": self.turns_used,
             "actions_taken": self.actions_taken,
+            "writes_applied": self.writes_applied,
             "errors": self.errors,
             "summary": self.summary,
         }
@@ -116,14 +118,15 @@ class Job(ABC):
                 tasks_skipped=len([t for t in completed_plan.tasks if t.status.value == "skipped"]),
                 turns_used=engine.turn_count,
                 actions_taken=engine.working_memory.action_count,
+                writes_applied=engine.successful_writes,
                 errors=[t.error for t in completed_plan.failed_tasks if t.error],
                 summary=self._generate_summary(completed_plan),
             )
 
             logger.info(
-                "[Job:%s] Finished in %.1fs — %d/%d tasks completed, %d turns",
+                "[Job:%s] Finished in %.1fs — %d/%d tasks completed, %d writes applied, %d turns",
                 self.name, duration, result.tasks_completed,
-                len(completed_plan.tasks), result.turns_used,
+                len(completed_plan.tasks), result.writes_applied, result.turns_used,
             )
             return result
 

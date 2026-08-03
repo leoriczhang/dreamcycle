@@ -101,6 +101,13 @@ class LLMConfig(BaseSettings):
     model: str = Field(default="ep-20260625144348-h9bt9", alias="DREAMCYCLE_MODEL")
     max_tokens: int = Field(default=4096, alias="DREAMCYCLE_LLM_MAX_TOKENS")
     temperature: float = Field(default=0.3, alias="DREAMCYCLE_TEMPERATURE")
+    # Embedding backend for semantic duplication detection. Reuses the LLM
+    # base_url/api_key by default; set the model to enable semantic dedup.
+    embed_model: str = Field(default="", alias="DREAMCYCLE_EMBED_MODEL")
+    embed_base_url: str = Field(default="", alias="DREAMCYCLE_EMBED_BASE_URL")
+    embed_api_key: str = Field(default="", alias="DREAMCYCLE_EMBED_API_KEY")
+    dedup_merge_threshold: float = Field(default=0.86, alias="DREAMCYCLE_DEDUP_MERGE_THRESHOLD")
+    dedup_warn_threshold: float = Field(default=0.72, alias="DREAMCYCLE_DEDUP_WARN_THRESHOLD")
 
     class Config:
         env_prefix = ""
@@ -112,6 +119,11 @@ class LLMConfig(BaseSettings):
             self.base_url = os.environ.get("OPENAI_BASE_URL", self.base_url)
         if not self.api_key:
             self.api_key = os.environ.get("OPENAI_API_KEY", "")
+        # Embedding endpoint defaults to the chat endpoint/key unless overridden.
+        if not self.embed_base_url:
+            self.embed_base_url = self.base_url
+        if not self.embed_api_key:
+            self.embed_api_key = self.api_key
 
 
 class SchedulerConfig(BaseSettings):
@@ -168,3 +180,23 @@ class DreamCycleConfig:
         self.log.log_dir.mkdir(parents=True, exist_ok=True)
         self.log.report_dir.mkdir(parents=True, exist_ok=True)
         self.log.state_file.parent.mkdir(parents=True, exist_ok=True)
+
+    def build_semantic_matcher(self):
+        """Construct the embedding-backed duplication matcher.
+
+        Returns a :class:`SemanticMatcher`; it is disabled (verdict ``unknown``)
+        when no embedding model is configured, so dedup never falls back to
+        lexical token overlap.
+        """
+        from .semantic import SemanticMatcher, make_openai_embedder
+
+        embed_fn = make_openai_embedder(
+            base_url=self.llm.embed_base_url,
+            api_key=self.llm.embed_api_key,
+            model=self.llm.embed_model,
+        )
+        return SemanticMatcher(
+            embed_fn,
+            merge_threshold=self.llm.dedup_merge_threshold,
+            warn_threshold=self.llm.dedup_warn_threshold,
+        )

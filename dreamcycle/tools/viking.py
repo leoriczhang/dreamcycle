@@ -28,12 +28,16 @@ import logging
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import httpx
 
 from ..config import OpenVikingConfig, parse_openviking_key
 from .base import Tool, ToolResult
+
+if TYPE_CHECKING:
+    from ..semantic import SemanticMatcher
+    from ..blackboard import Blackboard
 
 logger = logging.getLogger(__name__)
 
@@ -254,21 +258,9 @@ def _strip_leading_front_matter(content: str) -> str:
     return text
 
 
-def _is_distinct_team_content(category: str, title: str, content: str, existing: Dict[str, str]) -> bool:
-    """Conservative heuristic for whether a new memory is truly distinct."""
-    candidate = f"{title}\n{content}".lower()
-    candidate_tokens = set(re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]{2,}", candidate))
-    if not candidate_tokens:
-        return False
-    for existing_title, existing_content in existing.items():
-        text = f"{existing_title}\n{existing_content}".lower()
-        existing_tokens = set(re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]{2,}", text))
-        if not existing_tokens:
-            continue
-        overlap = len(candidate_tokens & existing_tokens) / max(1, min(len(candidate_tokens), len(existing_tokens)))
-        if overlap >= 0.55:
-            return False
-    return True
+def _comparable_text(title: str, content: str) -> str:
+    """Text used for semantic comparison: title plus a body excerpt."""
+    return f"{title}\n{content}".strip()
 
 
 def _slugify_title(title: str) -> str:
@@ -463,6 +455,38 @@ class VikingReadTool(Tool):
             source.user: source for source in (source_clients or []) if source.user
         }
 
+    def _client_for_uri(self, uri: str) -> VikingHTTPClient:
+        """Pick the client that owns ``uri`` (a peer source, else the maintainer)."""
+        parts = _uri_segments(str(uri or ""))
+        if (
+            len(parts) > 2
+            and parts[0] == "user"
+            and parts[1] not in _USER_RELATIVE_ROOTS
+        ):
+            return self._clients_by_user.get(parts[1], self._client)
+        return self._client
+
+    def _read_one(self, uri: str) -> ToolResult:
+        """Read a single URI with the correct owning client and scope guard."""
+        client = self._client_for_uri(uri)
+        if not in_readable_space(uri, client.user):
+            return ToolResult(
+                success=False,
+                output=f"DENIED: can only read your own memories/ or peers/ URIs: {uri}",
+            )
+        try:
+            resp = client.get("/api/v1/content/read", params={"uri": uri})
+            if resp.status_code == 200:
+                data = resp.json()
+                content = data.get("result", data.get("content", ""))
+                return ToolResult(success=True, output=content if content else "(empty)")
+            elif resp.status_code == 404:
+                return ToolResult(success=False, output=f"Not found: {uri}")
+            else:
+                return ToolResult(success=False, output=f"HTTP {resp.status_code}: {resp.text[:200]}")
+        except Exception as e:
+            return ToolResult(success=False, output="", error=str(e))
+
     @property
     def name(self) -> str:
         return "viking_read"
@@ -482,33 +506,73 @@ class VikingReadTool(Tool):
         }
 
     def execute(self, **kwargs) -> ToolResult:
-        uri = kwargs.get("uri", "")
-        client = self._client
-        parts = _uri_segments(str(uri or ""))
-        if (
-            len(parts) > 2
-            and parts[0] == "user"
-            and parts[1] not in _USER_RELATIVE_ROOTS
-        ):
-            client = self._clients_by_user.get(parts[1], self._client)
-        if not in_readable_space(uri, client.user):
-            return ToolResult(
-                success=False,
-                output=f"DENIED: can only read your own memories/ or peers/ URIs: {uri}",
-            )
+        return self._read_one(kwargs.get("uri", ""))
 
-        try:
-            resp = client.get("/api/v1/content/read", params={"uri": uri})
-            if resp.status_code == 200:
-                data = resp.json()
-                content = data.get("result", data.get("content", ""))
-                return ToolResult(success=True, output=content if content else "(empty)")
-            elif resp.status_code == 404:
-                return ToolResult(success=False, output=f"Not found: {uri}")
-            else:
-                return ToolResult(success=False, output=f"HTTP {resp.status_code}: {resp.text[:200]}")
-        except Exception as e:
-            return ToolResult(success=False, output="", error=str(e))
+
+class VikingReadManyTool(Tool):
+    """Read several viking:// URIs in one call (dedup/consolidate/merge prep).
+
+    Dedup, consolidation, and merges all need to read a *group* of documents
+    before acting. Doing that one ``viking_read`` at a time burns the turn
+    budget on IO; this batches them and returns each document keyed by URI.
+    """
+
+    def __init__(
+        self,
+        client: VikingHTTPClient,
+        source_clients: Optional[List[VikingHTTPClient]] = None,
+    ):
+        # Reuse VikingReadTool's per-URI routing + scope guard.
+        self._reader = VikingReadTool(client, source_clients=list(source_clients or []))
+
+    @property
+    def name(self) -> str:
+        return "viking_read_many"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Read multiple viking:// URIs at once (max 20) within your own memories/ "
+            "or peers/ space. Use this before dedup/merge to load all candidates in one step."
+        )
+
+    @property
+    def parameters_schema(self) -> Dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "uris": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "viking:// URIs to read (max 20).",
+                },
+            },
+            "required": ["uris"],
+        }
+
+    def execute(self, **kwargs) -> ToolResult:
+        uris = kwargs.get("uris") or []
+        if not isinstance(uris, list) or not uris:
+            return ToolResult(success=False, output="uris must be a non-empty list")
+        uris = [str(u) for u in uris][:20]
+        documents: Dict[str, Any] = {}
+        ok = 0
+        for uri in uris:
+            res = self._reader._read_one(uri)
+            documents[uri] = {
+                "success": res.success,
+                "content": res.output if res.success else "",
+                "error": None if res.success else res.output,
+            }
+            if res.success:
+                ok += 1
+        # Succeeds as long as at least one document was read; per-URI status is
+        # in the payload so the LLM can react to partial failures.
+        return ToolResult(
+            success=ok > 0,
+            output=json.dumps(documents, ensure_ascii=False, indent=2),
+            metadata={"requested": len(uris), "read": ok},
+        )
 
 
 class VikingBrowseTool(Tool):
@@ -578,9 +642,15 @@ class VikingRememberTool(Tool):
     authenticated user's own memory only.
     """
 
-    def __init__(self, client: VikingHTTPClient, customer_id: str = ""):
+    def __init__(
+        self,
+        client: VikingHTTPClient,
+        customer_id: str = "",
+        matcher: Optional["SemanticMatcher"] = None,
+    ):
         self._client = client
         self._customer_id = customer_id
+        self._matcher = matcher
 
     @property
     def name(self) -> str:
@@ -679,6 +749,7 @@ class VikingRememberTool(Tool):
             )
 
         existing = self._load_existing_category_docs(category)
+        dup_note = ""
         if target_uri:
             if not in_maintained_space(target_uri, self._customer_id, self._client.user):
                 return ToolResult(False, f"DENIED: target_uri must be in your own user-memory space {maintained_space_root(self._customer_id)}: {target_uri}")
@@ -697,16 +768,40 @@ class VikingRememberTool(Tool):
                         f"Candidates: {candidates}"
                     ),
                 )
-            if existing and not _is_distinct_team_content(category, title, content, existing):
-                candidates = list(existing)[:8]
-                return ToolResult(
-                    success=False,
-                    output=(
-                        "DENIED: new memory appears related to existing category documents. "
-                        "Merge/update an existing document via target_uri instead. "
-                        f"Candidates: {candidates}"
-                    ),
+            if existing and self._matcher is not None:
+                assessment = self._matcher.assess(
+                    _comparable_text(title, content), existing
                 )
+                verdict = assessment["verdict"]
+                best = assessment["best_uri"]
+                score = assessment["score"]
+                if verdict == "merge":
+                    # Semantic duplicate: block creation and hand back the exact
+                    # neighbour so the LLM updates it instead of forking a copy.
+                    return ToolResult(
+                        success=False,
+                        output=(
+                            "DENIED: this is semantically near-duplicate of an existing "
+                            f"document (cosine={score}). Update it in place instead of "
+                            "creating a parallel copy:\n"
+                            f"  target_uri: {best}\n"
+                            "Read it first, merge only the durable new facts, then rewrite "
+                            f"via target_uri. Other candidates: {list(existing)[:8]}"
+                        ),
+                    )
+                if verdict == "warn":
+                    # Related but plausibly distinct: allow, but surface the neighbour.
+                    dup_note = (
+                        f"; note: semantically related to {best} (cosine={score}) — "
+                        "merge into it if this duplicates it"
+                    )
+                elif verdict == "unknown":
+                    # No embedding backend / call failed: never fall back to lexical
+                    # overlap. Allow creation but ask the model to verify manually.
+                    dup_note = (
+                        "; note: semantic dedup unavailable — verify this is not a "
+                        f"duplicate of existing category docs before relying on it: {list(existing)[:8]}"
+                    )
             # Generate stable filename. Avoid creating user-facing docs with maintenance-project prefixes.
             slug = _slugify_title(title) if title else uuid.uuid4().hex[:12]
             uri = f"{maintained_space_root(self._customer_id)}{category}/{slug}.md"
@@ -738,7 +833,7 @@ class VikingRememberTool(Tool):
                 changes = title_changes + content_changes
                 if changes:
                     note = f"; sanitized forbidden user-facing terms: {sorted(set(changes))}"
-                return ToolResult(success=True, output=f"OK: stored at {uri}{note}")
+                return ToolResult(success=True, output=f"OK: stored at {uri}{note}{dup_note}")
             elif resp.status_code == 404:
                 # Parent directory doesn't exist — try create mode
                 payload["mode"] = "create"
@@ -748,7 +843,7 @@ class VikingRememberTool(Tool):
                     changes = title_changes + content_changes
                     if changes:
                         note = f"; sanitized forbidden user-facing terms: {sorted(set(changes))}"
-                    return ToolResult(success=True, output=f"OK: created at {uri}{note}")
+                    return ToolResult(success=True, output=f"OK: created at {uri}{note}{dup_note}")
                 return ToolResult(success=False, output=f"FAILED: HTTP {resp2.status_code}: {resp2.text[:200]}")
             else:
                 return ToolResult(
@@ -766,9 +861,15 @@ class VikingForgetTool(Tool):
     Only operates on the authenticated user's own memory space.
     """
 
-    def __init__(self, client: VikingHTTPClient, customer_id: str = ""):
+    def __init__(
+        self,
+        client: VikingHTTPClient,
+        customer_id: str = "",
+        blackboard: "Blackboard | None" = None,
+    ):
         self._client = client
         self._customer_id = customer_id
+        self._blackboard = blackboard
 
     @property
     def name(self) -> str:
@@ -814,6 +915,8 @@ class VikingForgetTool(Tool):
                 "to_uri": archived_uri,
             })
             if resp.status_code == 200:
+                if self._blackboard is not None:
+                    self._blackboard.mark_processed(uri, "archived", reason)
                 return ToolResult(success=True, output=f"OK: archived {uri} → {archived_uri} (reason: {reason})")
             elif resp.status_code == 404:
                 # File doesn't exist — already gone
@@ -879,3 +982,154 @@ class ListCustomersTool(Tool):
                 return ToolResult(success=False, output=f"HTTP {resp.status_code}")
         except Exception as e:
             return ToolResult(success=False, output="", error=str(e))
+
+
+class VikingMergeTool(Tool):
+    """Atomically consolidate duplicates: write the survivor, then archive sources.
+
+    Merging used to be an unguarded four-step dance (read A, read B, rewrite A,
+    archive B) that could leave a half-merged survivor plus lingering copies if
+    any step failed. This tool makes it one action with a safe ordering:
+
+    1. Validate the survivor and every source is in the maintained space.
+    2. Write the merged ``content`` to ``target_uri`` (replace).  If this fails,
+       nothing is archived — the store is left untouched.
+    3. Only after the survivor is persisted, archive each source to ``_archived/``.
+
+    Sources equal to the target are skipped so the survivor is never archived.
+    """
+
+    def __init__(self, client: VikingHTTPClient, customer_id: str = "", blackboard: "Blackboard | None" = None):
+        self._client = client
+        self._customer_id = customer_id
+        self._blackboard = blackboard
+
+    @property
+    def name(self) -> str:
+        return "viking_merge"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Atomically merge duplicates: write the consolidated markdown to target_uri "
+            "(an existing survivor), then archive the source URIs. Use this instead of a "
+            "manual remember+forget sequence when combining duplicate memories. "
+            "All URIs must be in your own memory space."
+        )
+
+    @property
+    def parameters_schema(self) -> Dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "target_uri": {
+                    "type": "string",
+                    "description": "Survivor URI to overwrite with the merged content (must already exist in your memory space).",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Full merged markdown body for the survivor.",
+                },
+                "source_uris": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Duplicate URIs to archive after the survivor is written (max 20).",
+                },
+                "reason": {"type": "string", "description": "Why these are being merged."},
+            },
+            "required": ["target_uri", "content", "source_uris"],
+        }
+
+    def execute(self, **kwargs) -> ToolResult:
+        target_uri = str(kwargs.get("target_uri", "")).strip()
+        content = kwargs.get("content", "")
+        sources = kwargs.get("source_uris") or []
+        reason = kwargs.get("reason", "memory maintenance merge")
+
+        if not target_uri or not isinstance(sources, list) or not sources:
+            return ToolResult(success=False, output="target_uri and a non-empty source_uris list are required")
+        if not in_maintained_space(target_uri, self._customer_id, self._client.user):
+            return ToolResult(
+                success=False,
+                output=f"DENIED: target_uri must be in your own memory space {maintained_space_root(self._customer_id)}: {target_uri}",
+            )
+
+        # Validate every source up front so we never write the survivor and then
+        # discover a source we are not allowed to touch.
+        sources = [str(s).strip() for s in sources][:20]
+        for src in sources:
+            if not in_maintained_space(src, self._customer_id, self._client.user):
+                return ToolResult(
+                    success=False,
+                    output=f"DENIED: source_uri outside your memory space: {src}",
+                )
+
+        content, content_changes = _sanitize_user_facing_text(content)
+        content = _strip_leading_front_matter(content)
+        now = datetime.now(timezone.utc)
+        # Preserve the target's category if present in its path segment.
+        category = "pattern"
+        seg = _user_relative_segments(target_uri, self._client.user) or []
+        base = seg[1:] if seg[:1] == ["memories"] else (seg[3:] if len(seg) > 3 else [])
+        if base and len(base) >= 2:
+            category = base[0]
+        archived_list = [s for s in sources if s != target_uri]
+        full_content = (
+            f"---\n"
+            f"category: {category}\n"
+            f"created_by: memory-maintainer\n"
+            f"created_at: {now.isoformat()}\n"
+            f"replaces: {json.dumps(archived_list, ensure_ascii=False)}\n"
+            f"---\n\n"
+            f"{content}"
+        )
+
+        # Step 1: write the survivor. Abort the whole merge if this fails so no
+        # source is archived against a stale/absent survivor.
+        try:
+            write = self._client.post(
+                "/api/v1/content/write",
+                json={"uri": target_uri, "content": full_content, "mode": "replace"},
+            )
+        except Exception as e:
+            return ToolResult(success=False, output="", error=f"survivor write failed: {e}")
+        if write.status_code != 200:
+            return ToolResult(
+                success=False,
+                output=f"FAILED: survivor write HTTP {write.status_code}: {write.text[:200]}; no sources archived",
+            )
+
+        # Step 2: archive each source (skip the survivor itself).
+        archived: List[str] = []
+        failed: List[str] = []
+        for src in sources:
+            if src == target_uri:
+                continue
+            try:
+                mv = self._client.post(
+                    "/api/v1/fs/mv",
+                    json={"from_uri": src, "to_uri": _archived_uri(src)},
+                )
+                if mv.status_code in (200, 404):
+                    archived.append(src)
+                    if self._blackboard is not None:
+                        self._blackboard.mark_processed(src, "merged", f"into {target_uri}")
+                else:
+                    failed.append(f"{src} (HTTP {mv.status_code})")
+            except Exception as e:  # noqa: BLE001 - report per-source, keep going
+                failed.append(f"{src} ({e})")
+
+        note = f"; sanitized: {sorted(set(content_changes))}" if content_changes else ""
+        summary = (
+            f"OK: merged into {target_uri} (reason: {reason}); "
+            f"archived {len(archived)}/{len(archived_list)} sources{note}"
+        )
+        if failed:
+            # Survivor is safe; some sources remain. Surface them so the LLM can
+            # retry archiving rather than assuming a clean merge.
+            return ToolResult(
+                success=True,
+                output=summary + f"; NOT archived (retry viking_forget): {failed}",
+                metadata={"archived": archived, "failed": failed},
+            )
+        return ToolResult(success=True, output=summary, metadata={"archived": archived})
